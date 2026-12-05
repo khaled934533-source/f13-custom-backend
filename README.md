@@ -22,6 +22,7 @@ The `/api/v1/auth/psn` and `/api/v1/protocol` routes return HTTP 501 instead of 
 - HTTP health and database checks.
 - KLAY-local account creation, session validation, heartbeat, and profile lookup.
 - SQLite-backed lobby membership and ready-state operations in the custom TCP service.
+- Authenticated HTTP lobby ready/unready endpoint with per-lobby ready-player counts.
 - Custom offline-match records and KLAY-local achievement records. These are not official platform trophies.
 - TCP frame codec regression tests.
 
@@ -62,6 +63,7 @@ The HTTP service and custom TCP listener run as separate listeners in the same p
 - `POST /api/v1/lobbies/create`
 - `GET /api/v1/lobbies/:lobby_id`
 - `POST /api/v1/lobbies/:lobby_id/join`
+- `POST /api/v1/lobbies/:lobby_id/ready` — authenticated ready/unready state
 - `POST /api/v1/lobbies/:lobby_id/leave`
 
 A successful build, health check, or TCP socket connection proves only that the service is running. It does not prove that a PS4/PS5 game client can authenticate or join a match. Do not advertise console compatibility until protocol behavior is established from legitimate client/server traces and tested on target game versions.
