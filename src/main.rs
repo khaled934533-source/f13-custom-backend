@@ -948,6 +948,44 @@ async fn create_lobby_handler(
     }))
 }
 
+async fn list_lobbies_handler(State(state): State<AppState>) -> Json<Value> {
+    let lobbies = sqlx::query_as::<_, (String, String, String, i32)>(
+        r#"
+        SELECT lobby_id, name, host_user_id, max_players
+        FROM lobbies
+        ORDER BY created_at DESC
+        "#,
+    )
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+
+    let mut result = Vec::new();
+
+    for (lobby_id, name, host_user_id, max_players) in lobbies {
+        let players: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM lobby_players WHERE lobby_id = ?")
+                .bind(&lobby_id)
+                .fetch_one(&state.db)
+                .await
+                .unwrap_or(0);
+
+        result.push(json!({
+            "lobbyId": lobby_id,
+            "name": name,
+            "hostUserId": host_user_id,
+            "maxPlayers": max_players,
+            "players": players,
+            "status": if players >= max_players as i64 { "full" } else { "waiting" }
+        }));
+    }
+
+    Json(json!({
+        "success": true,
+        "lobbies": result
+    }))
+}
+
 async fn get_lobby_handler(
     State(state): State<AppState>,
     Path(lobby_id): Path<String>,
