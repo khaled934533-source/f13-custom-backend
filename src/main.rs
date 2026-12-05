@@ -157,6 +157,20 @@ async fn main() {
     .await
     .expect("Failed to create lobbies table");
 
+    let started_column: Option<String> = sqlx::query_scalar(
+        "SELECT name FROM pragma_table_info('lobbies') WHERE name = 'started'",
+    )
+    .fetch_optional(&db)
+    .await
+    .expect("Failed to inspect lobbies table");
+
+    if started_column.is_none() {
+        sqlx::query("ALTER TABLE lobbies ADD COLUMN started INTEGER NOT NULL DEFAULT 0")
+            .execute(&db)
+            .await
+            .expect("Failed to add started column to lobbies");
+    }
+
     sqlx::query(
         r#"
         CREATE TABLE IF NOT EXISTS lobby_players (
@@ -301,6 +315,7 @@ async fn main() {
         .route("/api/v1/lobbies/:lobby_id", get(get_lobby_handler))
         .route("/api/v1/lobbies/:lobby_id/join", post(join_lobby_handler))
         .route("/api/v1/lobbies/:lobby_id/ready", post(set_lobby_ready_handler))
+        .route("/api/v1/lobbies/:lobby_id/start", post(start_lobby_handler))
         .route("/api/v1/lobbies/:lobby_id/leave", post(leave_lobby_handler))
         .with_state(state)
         .layer(cors);
@@ -1251,6 +1266,96 @@ async fn set_lobby_ready_handler(
     }
 }
 
+
+async fn start_lobby_handler(
+    State(state): State<AppState>,
+    Path(lobby_id): Path<String>,
+    Json(request): Json<LobbyJoinRequest>,
+) -> Json<Value> {
+    let token = request.token.trim();
+    if token.is_empty() {
+        return Json(json!({"success": false, "error": "missing_token"}));
+    }
+
+    let user_id: Option<String> = match sqlx::query_scalar(
+        "SELECT user_id FROM sessions WHERE token = ?",
+    )
+    .bind(token)
+    .fetch_optional(&state.db)
+    .await {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("Session lookup failed while starting lobby: {error}");
+            return Json(json!({"success": false, "error": "database_error"}));
+        }
+    };
+
+    let Some(user_id) = user_id else {
+        return Json(json!({"success": false, "error": "invalid_session"}));
+    };
+
+    let result = sqlx::query(
+        r#"
+        UPDATE lobbies
+        SET started = 1
+        WHERE lobby_id = ?
+          AND host_user_id = ?
+          AND started = 0
+          AND EXISTS (
+              SELECT 1 FROM lobby_players
+              WHERE lobby_id = ? AND user_id = ?
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM lobby_players
+              WHERE lobby_id = ? AND ready = 0
+          )
+        "#,
+    )
+    .bind(&lobby_id)
+    .bind(&user_id)
+    .bind(&lobby_id)
+    .bind(&user_id)
+    .bind(&lobby_id)
+    .execute(&state.db)
+    .await;
+
+    match result {
+        Ok(result) if result.rows_affected() > 0 => Json(json!({
+            "success": true,
+            "lobbyId": lobby_id,
+            "status": "started"
+        })),
+        Ok(_) => {
+            let lobby = sqlx::query_as::<_, (String, i64)>(
+                "SELECT host_user_id, started FROM lobbies WHERE lobby_id = ?",
+            )
+            .bind(&lobby_id)
+            .fetch_optional(&state.db)
+            .await;
+
+            match lobby {
+                Ok(None) => Json(json!({"success": false, "error": "lobby_not_found"})),
+                Ok(Some((host, _))) if host != user_id =>
+                    Json(json!({"success": false, "error": "host_required"})),
+                Ok(Some((_, started))) if started != 0 =>
+                    Json(json!({"success": false, "error": "lobby_already_started"})),
+                Ok(Some(_)) => Json(json!({
+                    "success": false,
+                    "error": "all_players_must_be_ready",
+                    "message": "The host must be a member and every lobby member must be ready."
+                })),
+                Err(error) => {
+                    eprintln!("Lobby start validation failed: {error}");
+                    Json(json!({"success": false, "error": "database_error"}))
+                }
+            }
+        }
+        Err(error) => {
+            eprintln!("Failed to start lobby: {error}");
+            Json(json!({"success": false, "error": "lobby_start_failed"}))
+        }
+    }
+}
 
 async fn leave_lobby_handler(
     State(state): State<AppState>,
