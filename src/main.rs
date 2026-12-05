@@ -945,9 +945,9 @@ async fn create_lobby_handler(
 }
 
 async fn list_lobbies_handler(State(state): State<AppState>) -> Json<Value> {
-    let lobbies = sqlx::query_as::<_, (String, String, String, i32)>(
+    let lobbies = sqlx::query_as::<_, (String, String, String, i32, i64)>(
         r#"
-        SELECT lobby_id, name, host_user_id, max_players
+        SELECT lobby_id, name, host_user_id, max_players, started
         FROM lobbies
         ORDER BY created_at DESC
         "#,
@@ -958,7 +958,7 @@ async fn list_lobbies_handler(State(state): State<AppState>) -> Json<Value> {
 
     let mut result = Vec::new();
 
-    for (lobby_id, name, host_user_id, max_players) in lobbies {
+    for (lobby_id, name, host_user_id, max_players, started) in lobbies {
         let players: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM lobby_players WHERE lobby_id = ?")
                 .bind(&lobby_id)
@@ -972,7 +972,8 @@ async fn list_lobbies_handler(State(state): State<AppState>) -> Json<Value> {
             "hostUserId": host_user_id,
             "maxPlayers": max_players,
             "players": players,
-            "status": if players >= max_players as i64 { "full" } else { "waiting" }
+            "started": started != 0,
+            "status": if started != 0 { "started" } else if players >= max_players as i64 { "full" } else { "waiting" }
         }));
     }
 
@@ -986,9 +987,9 @@ async fn get_lobby_handler(
     State(state): State<AppState>,
     Path(lobby_id): Path<String>,
 ) -> Json<Value> {
-    let lobby = sqlx::query_as::<_, (String, String, String, i32)>(
+    let lobby = sqlx::query_as::<_, (String, String, String, i32, i64)>(
         r#"
-        SELECT lobby_id, name, host_user_id, max_players
+        SELECT lobby_id, name, host_user_id, max_players, started
         FROM lobbies
         WHERE lobby_id = ?
         "#,
@@ -997,7 +998,7 @@ async fn get_lobby_handler(
     .fetch_optional(&state.db)
     .await;
 
-    let Some((lobby_id, name, host_user_id, max_players)) = lobby.ok().flatten() else {
+    let Some((lobby_id, name, host_user_id, max_players, started)) = lobby.ok().flatten() else {
         return Json(json!({
             "success": false,
             "error": "lobby_not_found"
@@ -1040,7 +1041,8 @@ async fn get_lobby_handler(
             "hostUserId": host_user_id,
             "maxPlayers": max_players,
             "players": player_count,
-            "status": if player_count >= max_players as i64 { "full" } else { "waiting" },
+            "started": started != 0,
+            "status": if started != 0 { "started" } else if player_count >= max_players as i64 { "full" } else { "waiting" },
             "members": player_list
         }
     }))
@@ -1144,6 +1146,13 @@ async fn join_lobby_handler(
 
     if !did_insert {
         let _ = tx.rollback().await;
+        let started: i64 = sqlx::query_scalar(
+            "SELECT started FROM lobbies WHERE lobby_id = ?",
+        )
+        .bind(&lobby_id).fetch_optional(&state.db).await.unwrap_or(None).unwrap_or(0);
+        if started != 0 {
+            return Json(json!({"success": false, "error": "lobby_already_started"}));
+        }
         let players: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM lobby_players WHERE lobby_id = ?",
         )
@@ -1259,10 +1268,20 @@ async fn set_lobby_ready_handler(
                 }
             }
         }
-        Ok(_) => Json(json!({
-            "success": false,
-            "error": "lobby_membership_required"
-        })),
+        Ok(_) => {
+            let started: Option<i64> = sqlx::query_scalar(
+                "SELECT started FROM lobbies WHERE lobby_id = ?",
+            )
+            .bind(&lobby_id)
+            .fetch_optional(&state.db)
+            .await
+            .unwrap_or(None);
+            if started.unwrap_or(0) != 0 {
+                Json(json!({ "success": false, "error": "lobby_already_started" }))
+            } else {
+                Json(json!({ "success": false, "error": "lobby_membership_required" }))
+            }
+        },
         Err(error) => {
             eprintln!("Failed to update lobby ready state: {error}");
             Json(json!({
