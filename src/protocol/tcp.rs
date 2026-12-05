@@ -503,69 +503,58 @@ async fn handle_message(
                     &session_id[..8]
                 );
 
-            let result = sqlx::query(
-                r#"
-                INSERT INTO lobbies (
-                    lobby_id,
-                    name,
-                    host_user_id,
-                    max_players
-                )
-                VALUES (?, ?, ?, ?)
-                "#,
+            let mut tx = match db.begin().await {
+                Ok(tx) => tx,
+                Err(error) => {
+                    eprintln!("Failed to begin TCP session creation: {error}");
+                    return ServerMessage::Error {
+                        code: 1003,
+                        message: "session_create_failed".to_string(),
+                    };
+                }
+            };
+
+            let created = sqlx::query(
+                "INSERT INTO lobbies (lobby_id, name, host_user_id, max_players) VALUES (?, ?, ?, ?)",
             )
             .bind(&session_id)
             .bind(&lobby_name)
             .bind(&user_id)
             .bind(8i32)
-            .execute(db)
+            .execute(&mut *tx)
             .await;
 
-            if let Err(error) = result {
-                eprintln!(
-                    "Failed to create session: {error}"
-                );
-
+            if let Err(error) = created {
+                eprintln!("Failed to create TCP session: {error}");
+                let _ = tx.rollback().await;
                 return ServerMessage::Error {
                     code: 1003,
-                    message:
-                        "session_create_failed"
-                            .to_string(),
+                    message: "session_create_failed".to_string(),
                 };
             }
 
-            let result = sqlx::query(
-                r#"
-                INSERT INTO lobby_players (
-                    lobby_id,
-                    user_id,
-                    ready
-                )
-                VALUES (?, ?, 0)
-                "#,
+            let joined = sqlx::query(
+                "INSERT INTO lobby_players (lobby_id, user_id, ready) VALUES (?, ?, 0)",
             )
             .bind(&session_id)
             .bind(&user_id)
-            .execute(db)
+            .execute(&mut *tx)
             .await;
 
-            if let Err(error) = result {
-                eprintln!(
-                    "Failed to add session host: {error}"
-                );
-
-                let _ = sqlx::query(
-                    "DELETE FROM lobbies WHERE lobby_id = ?",
-                )
-                .bind(&session_id)
-                .execute(db)
-                .await;
-
+            if let Err(error) = joined {
+                eprintln!("Failed to add TCP session host: {error}");
+                let _ = tx.rollback().await;
                 return ServerMessage::Error {
                     code: 1004,
-                    message:
-                        "session_host_join_failed"
-                            .to_string(),
+                    message: "session_host_join_failed".to_string(),
+                };
+            }
+
+            if let Err(error) = tx.commit().await {
+                eprintln!("Failed to commit TCP session creation: {error}");
+                return ServerMessage::Error {
+                    code: 1003,
+                    message: "session_create_failed".to_string(),
                 };
             }
 
@@ -635,72 +624,55 @@ async fn handle_message(
                 };
             };
 
-            let count: i64 =
-                sqlx::query_scalar(
-                    r#"
-                    SELECT COUNT(*)
-                    FROM lobby_players
-                    WHERE lobby_id = ?
-                    "#,
-                )
-                .bind(&session_id)
-                .fetch_one(db)
-                .await
-                .unwrap_or(0);
-
-            let already_joined: i64 =
-                sqlx::query_scalar(
-                    r#"
-                    SELECT COUNT(*)
-                    FROM lobby_players
-                    WHERE lobby_id = ?
-                    AND user_id = ?
-                    "#,
-                )
-                .bind(&session_id)
-                .bind(&user_id)
-                .fetch_one(db)
-                .await
-                .unwrap_or(0);
-
-            if already_joined == 0
-                && count >= max_players as i64
+            let already_joined: bool = match sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM lobby_players WHERE lobby_id = ? AND user_id = ?",
+            )
+            .bind(&session_id)
+            .bind(&user_id)
+            .fetch_one(db)
+            .await
             {
-                return ServerMessage::Error {
-                    code: 1007,
-                    message:
-                        "session_full"
-                            .to_string(),
-                };
-            }
+                Ok(count) => count > 0,
+                Err(error) => {
+                    eprintln!("Failed to check TCP lobby membership: {error}");
+                    return ServerMessage::Error {
+                        code: 1008,
+                        message: "session_join_failed".to_string(),
+                    };
+                }
+            };
 
-            if already_joined == 0 {
-                let result = sqlx::query(
+            if !already_joined {
+                // Atomic capacity enforcement: concurrent joins cannot exceed max_players.
+                let inserted = sqlx::query(
                     r#"
-                    INSERT INTO lobby_players (
-                        lobby_id,
-                        user_id,
-                        ready
-                    )
-                    VALUES (?, ?, 0)
+                    INSERT INTO lobby_players (lobby_id, user_id, ready)
+                    SELECT ?, ?, 0
+                    WHERE (SELECT COUNT(*) FROM lobby_players WHERE lobby_id = ?) < ?
                     "#,
                 )
                 .bind(&session_id)
                 .bind(&user_id)
+                .bind(&session_id)
+                .bind(max_players)
                 .execute(db)
                 .await;
 
-                if let Err(error) = result {
-                    eprintln!(
-                        "Failed to join session: {error}"
-                    );
-
-                    return ServerMessage::Error {
-                        code: 1008,
-                        message:
-                            "session_join_failed"
-                                .to_string(),
-                    };
+                match inserted {
+                    Ok(result) if result.rows_affected() > 0 => {}
+                    Ok(_) => {
+                        return ServerMessage::Error {
+                            code: 1007,
+                            message: "session_full".to_string(),
+                        };
+                    }
+                    Err(error) => {
+                        eprintln!("Failed to join TCP session: {error}");
+                        return ServerMessage::Error {
+                            code: 1008,
+                            message: "session_join_failed".to_string(),
+                        };
+                    }
                 }
             }
 
@@ -764,59 +736,107 @@ async fn handle_message(
                 };
             };
 
-            let result = sqlx::query(
-                r#"
-                DELETE FROM lobby_players
-                WHERE lobby_id = ?
-                AND user_id = ?
-                "#,
+            let mut tx = match db.begin().await {
+                Ok(tx) => tx,
+                Err(error) => {
+                    eprintln!("Failed to begin TCP session leave: {error}");
+                    return ServerMessage::Error {
+                        code: 1009,
+                        message: "session_leave_failed".to_string(),
+                    };
+                }
+            };
+
+            if let Err(error) = sqlx::query(
+                "DELETE FROM lobby_players WHERE lobby_id = ? AND user_id = ?",
             )
             .bind(&session_id)
             .bind(&user_id)
-            .execute(db)
-            .await;
-
-            if let Err(error) = result {
-                eprintln!(
-                    "Failed to leave session: {error}"
-                );
-
+            .execute(&mut *tx)
+            .await
+            {
+                eprintln!("Failed to leave TCP session: {error}");
+                let _ = tx.rollback().await;
                 return ServerMessage::Error {
                     code: 1009,
-                    message:
-                        "session_leave_failed"
-                            .to_string(),
+                    message: "session_leave_failed".to_string(),
                 };
             }
 
-            if state.session_id.as_deref()
-                == Some(session_id.as_str())
+            // Transfer ownership to the earliest remaining member when the host leaves.
+            if let Err(error) = sqlx::query(
+                r#"
+                UPDATE lobbies
+                SET host_user_id = (
+                    SELECT user_id FROM lobby_players
+                    WHERE lobby_id = ?
+                    ORDER BY joined_at ASC, user_id ASC
+                    LIMIT 1
+                )
+                WHERE lobby_id = ? AND host_user_id = ?
+                  AND EXISTS (SELECT 1 FROM lobby_players WHERE lobby_id = ?)
+                "#,
+            )
+            .bind(&session_id)
+            .bind(&session_id)
+            .bind(&user_id)
+            .bind(&session_id)
+            .execute(&mut *tx)
+            .await
             {
+                eprintln!("Failed to transfer TCP session host: {error}");
+                let _ = tx.rollback().await;
+                return ServerMessage::Error {
+                    code: 1009,
+                    message: "session_leave_failed".to_string(),
+                };
+            }
+
+            let remaining: i64 = match sqlx::query_scalar(
+                "SELECT COUNT(*) FROM lobby_players WHERE lobby_id = ?",
+            )
+            .bind(&session_id)
+            .fetch_one(&mut *tx)
+            .await
+            {
+                Ok(count) => count,
+                Err(error) => {
+                    eprintln!("Failed to count TCP session members: {error}");
+                    let _ = tx.rollback().await;
+                    return ServerMessage::Error {
+                        code: 1009,
+                        message: "session_leave_failed".to_string(),
+                    };
+                }
+            };
+
+            if remaining == 0 {
+                if let Err(error) = sqlx::query("DELETE FROM lobbies WHERE lobby_id = ?")
+                    .bind(&session_id)
+                    .execute(&mut *tx)
+                    .await
+                {
+                    eprintln!("Failed to delete empty TCP session: {error}");
+                    let _ = tx.rollback().await;
+                    return ServerMessage::Error {
+                        code: 1009,
+                        message: "session_leave_failed".to_string(),
+                    };
+                }
+            }
+
+            if let Err(error) = tx.commit().await {
+                eprintln!("Failed to commit TCP session leave: {error}");
+                return ServerMessage::Error {
+                    code: 1009,
+                    message: "session_leave_failed".to_string(),
+                };
+            }
+
+            if state.session_id.as_deref() == Some(session_id.as_str()) {
                 state.session_id = None;
                 state.ready = false;
                 state.started = false;
-            }
-
-            let remaining: i64 =
-                sqlx::query_scalar(
-                    r#"
-                    SELECT COUNT(*)
-                    FROM lobby_players
-                    WHERE lobby_id = ?
-                    "#,
-                )
-                .bind(&session_id)
-                .fetch_one(db)
-                .await
-                .unwrap_or(0);
-
-            if remaining == 0 {
-                let _ = sqlx::query(
-                    "DELETE FROM lobbies WHERE lobby_id = ?",
-                )
-                .bind(&session_id)
-                .execute(db)
-                .await;
             }
 
             ServerMessage::SessionLeft {
