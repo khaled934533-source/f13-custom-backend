@@ -20,7 +20,7 @@ use uuid::Uuid;
 mod protocol;
 
 
-const SERVER_VERSION: &str = "0.5.0";
+const SERVER_VERSION: &str = "0.6.0";
 const DEFAULT_MAX_PLAYERS: i32 = 8;
 
 #[derive(Clone)]
@@ -49,6 +49,12 @@ struct LobbyCreateRequest {
 #[derive(Debug, Deserialize)]
 struct LobbyJoinRequest {
     token: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct LobbyReadyRequest {
+    token: String,
+    ready: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -294,6 +300,7 @@ async fn main() {
         .route("/api/v1/lobbies/create", post(create_lobby_handler))
         .route("/api/v1/lobbies/:lobby_id", get(get_lobby_handler))
         .route("/api/v1/lobbies/:lobby_id/join", post(join_lobby_handler))
+        .route("/api/v1/lobbies/:lobby_id/ready", post(set_lobby_ready_handler))
         .route("/api/v1/lobbies/:lobby_id/leave", post(leave_lobby_handler))
         .with_state(state)
         .layer(cors);
@@ -1178,6 +1185,96 @@ async fn join_lobby_handler(
     }))
 }
 
+async fn set_lobby_ready_handler(
+    State(state): State<AppState>,
+    Path(lobby_id): Path<String>,
+    Json(request): Json<LobbyReadyRequest>,
+) -> Json<Value> {
+    let token = request.token.trim();
+    if token.is_empty() {
+        return Json(json!({
+            "success": false,
+            "error": "missing_token"
+        }));
+    }
+
+    let user_id: Option<String> = match sqlx::query_scalar(
+        "SELECT user_id FROM sessions WHERE token = ?"
+    )
+    .bind(token)
+    .fetch_optional(&state.db)
+    .await {
+        Ok(user_id) => user_id,
+        Err(error) => {
+            eprintln!("Session lookup failed while setting ready state: {error}");
+            return Json(json!({
+                "success": false,
+                "error": "database_error"
+            }));
+        }
+    };
+
+    let Some(user_id) = user_id else {
+        return Json(json!({
+            "success": false,
+            "error": "invalid_session"
+        }));
+    };
+
+    let result = sqlx::query(
+        "UPDATE lobby_players SET ready = ? WHERE lobby_id = ? AND user_id = ?"
+    )
+    .bind(request.ready)
+    .bind(&lobby_id)
+    .bind(&user_id)
+    .execute(&state.db)
+    .await;
+
+    match result {
+        Ok(result) if result.rows_affected() > 0 => {
+            let counts = sqlx::query_as::<_, (i64, i64)>(
+                "SELECT COUNT(*), COALESCE(SUM(ready), 0) FROM lobby_players WHERE lobby_id = ?"
+            )
+            .bind(&lobby_id)
+            .fetch_optional(&state.db)
+            .await;
+
+            match counts {
+                Ok(Some((players, ready_players))) => Json(json!({
+                    "success": true,
+                    "lobbyId": lobby_id,
+                    "userId": user_id,
+                    "ready": request.ready,
+                    "players": players,
+                    "readyPlayers": ready_players
+                })),
+                Ok(None) => Json(json!({
+                    "success": false,
+                    "error": "lobby_not_found"
+                })),
+                Err(error) => {
+                    eprintln!("Failed to count ready players: {error}");
+                    Json(json!({
+                        "success": false,
+                        "error": "database_error"
+                    }))
+                }
+            }
+        }
+        Ok(_) => Json(json!({
+            "success": false,
+            "error": "lobby_membership_required"
+        })),
+        Err(error) => {
+            eprintln!("Failed to update lobby ready state: {error}");
+            Json(json!({
+                "success": false,
+                "error": "ready_update_failed"
+            }))
+        }
+    }
+}
+
 async fn leave_lobby_handler(
     State(state): State<AppState>,
     Path(lobby_id): Path<String>,
@@ -1267,6 +1364,7 @@ async fn server_info_handler(State(state): State<AppState>) -> Json<Value> {
             "lobbies",
             "lobby_details",
             "lobby_join",
+            "lobby_ready_state",
             "lobby_leave",
             "protocol",
             "custom_tcp_protocol",
