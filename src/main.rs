@@ -20,7 +20,7 @@ use uuid::Uuid;
 mod protocol;
 
 
-const SERVER_VERSION: &str = "0.7.0";
+const SERVER_VERSION: &str = "0.8.0";
 const DEFAULT_MAX_PLAYERS: i32 = 8;
 
 #[derive(Clone)]
@@ -334,7 +334,7 @@ async fn main() {
 }
 
 async fn home_handler() -> &'static str {
-    "KLAY Friday the 13th Private Server v0.7.0"
+    "KLAY Friday the 13th Private Server v0.8.0"
 }
 
 async fn health_handler(State(state): State<AppState>) -> Json<Value> {
