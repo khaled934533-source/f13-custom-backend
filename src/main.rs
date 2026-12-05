@@ -602,43 +602,24 @@ async fn record_offline_start_handler(
         }
     };
 
-    let unlock_result = sqlx::query(
-        r#"
-        WITH RECURSIVE seq(x) AS (
-            SELECT 1
-            UNION ALL
-            SELECT x + 1 FROM seq WHERE x < 999
-        )
-        INSERT OR IGNORE INTO klay_achievements
-            (user_id, achievement_id)
-        SELECT ?, 'offline_trophy_' || printf('%03d', x)
-        FROM seq
-        "#,
-    )
-    .bind(&user_id)
-    .execute(&state.db)
-    .await;
-
-    if let Err(error) = unlock_result {
-        eprintln!("Failed to save achievements: {error}");
-        return Json(json!({
-            "success": false,
-            "error": "achievement_save_failed"
-        }));
-    }
-
-    let unlocked: i64 = sqlx::query_scalar(
-        r#"
-        SELECT COUNT(*)
-        FROM klay_achievements
-        WHERE user_id = ?
-          AND achievement_id LIKE 'offline_trophy_%'
-        "#,
+    // Starting a match must not unlock achievements. Achievement records
+    // are granted only by verified completion events in record_offline_match.
+    let unlocked: i64 = match sqlx::query_scalar(
+        "SELECT COUNT(*) FROM klay_achievements WHERE user_id = ?",
     )
     .bind(&user_id)
     .fetch_one(&state.db)
     .await
-    .unwrap_or(0);
+    {
+        Ok(count) => count,
+        Err(error) => {
+            eprintln!("Failed to read KLAY achievements: {error}");
+            return Json(json!({
+                "success": false,
+                "error": "achievement_read_failed"
+            }));
+        }
+    };
 
     Json(json!({
         "success": true,
