@@ -20,7 +20,7 @@ use uuid::Uuid;
 mod protocol;
 
 
-const SERVER_VERSION: &str = "0.6.0";
+const SERVER_VERSION: &str = "0.7.0";
 const DEFAULT_MAX_PLAYERS: i32 = 8;
 
 #[derive(Clone)]
@@ -319,7 +319,7 @@ async fn main() {
 }
 
 async fn home_handler() -> &'static str {
-    "KLAY Friday the 13th Private Server v0.5.0"
+    "KLAY Friday the 13th Private Server v0.7.0"
 }
 
 async fn health_handler(State(state): State<AppState>) -> Json<Value> {
@@ -863,87 +863,80 @@ async fn trophy_progress_handler(
     }))
 }
 
+
 async fn create_lobby_handler(
     State(state): State<AppState>,
     Json(request): Json<LobbyCreateRequest>,
 ) -> Json<Value> {
     let session = sqlx::query_as::<_, (String, String)>(
-        r#"
-        SELECT user_id, display_name
-        FROM sessions
-        WHERE token = ?
-        "#,
+        "SELECT user_id, display_name FROM sessions WHERE token = ?",
     )
     .bind(&request.token)
     .fetch_optional(&state.db)
     .await;
 
     let Some((user_id, display_name)) = session.ok().flatten() else {
-        return Json(json!({
-            "success": false,
-            "error": "invalid_session"
-        }));
+        return Json(json!({"success": false, "error": "invalid_session"}));
     };
 
-    let lobby_id = Uuid::new_v4().to_string();
-
-    let name = request
-        .name
-        .unwrap_or_else(|| format!("{display_name}'s Lobby"));
-
-    let max_players = request
-        .max_players
-        .unwrap_or(DEFAULT_MAX_PLAYERS)
-        .clamp(1, DEFAULT_MAX_PLAYERS);
-
-    let create_result = sqlx::query(
-        r#"
-        INSERT INTO lobbies (lobby_id, name, host_user_id, max_players)
-        VALUES (?, ?, ?, ?)
-        "#,
-    )
-    .bind(&lobby_id)
-    .bind(&name)
-    .bind(&user_id)
-    .bind(max_players)
-    .execute(&state.db)
-    .await;
-
-    if let Err(error) = create_result {
-        eprintln!("Failed to create lobby: {error}");
+    let max_players = request.max_players.unwrap_or(DEFAULT_MAX_PLAYERS);
+    if !(1..=DEFAULT_MAX_PLAYERS).contains(&max_players) {
         return Json(json!({
             "success": false,
-            "error": "lobby_create_failed"
+            "error": "invalid_max_players",
+            "minPlayers": 1,
+            "maxPlayers": DEFAULT_MAX_PLAYERS
         }));
     }
 
-    let player_result = sqlx::query(
-        r#"
-        INSERT INTO lobby_players (lobby_id, user_id, ready)
-        VALUES (?, ?, 0)
-        "#,
-    )
-    .bind(&lobby_id)
-    .bind(&user_id)
-    .execute(&state.db)
-    .await;
-
-    if let Err(error) = player_result {
-        eprintln!("Failed to add lobby host: {error}");
-
-        let _ = sqlx::query("DELETE FROM lobbies WHERE lobby_id = ?")
-            .bind(&lobby_id)
-            .execute(&state.db)
-            .await;
-
+    let name = request.name.unwrap_or_else(|| format!("{display_name}'s Lobby")).trim().to_string();
+    if name.is_empty() || name.chars().count() > 48 {
         return Json(json!({
             "success": false,
-            "error": "lobby_host_join_failed"
+            "error": "invalid_lobby_name",
+            "message": "Lobby name must contain between 1 and 48 characters."
         }));
+    }
+
+    let lobby_id = Uuid::new_v4().to_string();
+    let mut tx = match state.db.begin().await {
+        Ok(tx) => tx,
+        Err(error) => {
+            eprintln!("Failed to begin lobby creation transaction: {error}");
+            return Json(json!({"success": false, "error": "database_error"}));
+        }
+    };
+
+    let created = sqlx::query(
+        "INSERT INTO lobbies (lobby_id, name, host_user_id, max_players) VALUES (?, ?, ?, ?)",
+    )
+    .bind(&lobby_id).bind(&name).bind(&user_id).bind(max_players)
+    .execute(&mut *tx).await;
+
+    if let Err(error) = created {
+        eprintln!("Failed to create lobby: {error}");
+        let _ = tx.rollback().await;
+        return Json(json!({"success": false, "error": "lobby_create_failed"}));
+    }
+
+    let joined = sqlx::query(
+        "INSERT INTO lobby_players (lobby_id, user_id, ready) VALUES (?, ?, 0)",
+    )
+    .bind(&lobby_id).bind(&user_id)
+    .execute(&mut *tx).await;
+
+    if let Err(error) = joined {
+        eprintln!("Failed to add lobby host: {error}");
+        let _ = tx.rollback().await;
+        return Json(json!({"success": false, "error": "lobby_host_join_failed"}));
+    }
+
+    if let Err(error) = tx.commit().await {
+        eprintln!("Failed to commit lobby creation: {error}");
+        return Json(json!({"success": false, "error": "lobby_create_failed"}));
     }
 
     println!("Lobby created: {} host={}", lobby_id, user_id);
-
     Json(json!({
         "success": true,
         "lobbyId": lobby_id,
@@ -952,44 +945,6 @@ async fn create_lobby_handler(
         "maxPlayers": max_players,
         "players": 1,
         "status": "waiting"
-    }))
-}
-
-async fn list_lobbies_handler(State(state): State<AppState>) -> Json<Value> {
-    let lobbies = sqlx::query_as::<_, (String, String, String, i32)>(
-        r#"
-        SELECT lobby_id, name, host_user_id, max_players
-        FROM lobbies
-        ORDER BY created_at DESC
-        "#,
-    )
-    .fetch_all(&state.db)
-    .await
-    .unwrap_or_default();
-
-    let mut result = Vec::new();
-
-    for (lobby_id, name, host_user_id, max_players) in lobbies {
-        let players: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM lobby_players WHERE lobby_id = ?")
-                .bind(&lobby_id)
-                .fetch_one(&state.db)
-                .await
-                .unwrap_or(0);
-
-        result.push(json!({
-            "lobbyId": lobby_id,
-            "name": name,
-            "hostUserId": host_user_id,
-            "maxPlayers": max_players,
-            "players": players,
-            "status": if players >= max_players as i64 { "full" } else { "waiting" }
-        }));
-    }
-
-    Json(json!({
-        "success": true,
-        "lobbies": result
     }))
 }
 
@@ -1057,122 +1012,124 @@ async fn get_lobby_handler(
     }))
 }
 
+
 async fn join_lobby_handler(
     State(state): State<AppState>,
     Path(lobby_id): Path<String>,
     Json(request): Json<LobbyJoinRequest>,
 ) -> Json<Value> {
-    let user_id: Option<String> =
-        sqlx::query_scalar("SELECT user_id FROM sessions WHERE token = ?")
-            .bind(&request.token)
-            .fetch_optional(&state.db)
-            .await
-            .unwrap_or(None);
+    let user_id: Option<String> = match sqlx::query_scalar(
+        "SELECT user_id FROM sessions WHERE token = ?",
+    )
+    .bind(&request.token)
+    .fetch_optional(&state.db)
+    .await {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("Session lookup failed during lobby join: {error}");
+            return Json(json!({"success": false, "error": "database_error"}));
+        }
+    };
 
     let Some(user_id) = user_id else {
-        return Json(json!({
-            "success": false,
-            "error": "invalid_session"
-        }));
+        return Json(json!({"success": false, "error": "invalid_session"}));
     };
 
     let lobby = sqlx::query_as::<_, (String, String, i32)>(
-        r#"
-        SELECT name, host_user_id, max_players
-        FROM lobbies
-        WHERE lobby_id = ?
-        "#,
+        "SELECT name, host_user_id, max_players FROM lobbies WHERE lobby_id = ?",
     )
     .bind(&lobby_id)
     .fetch_optional(&state.db)
-    .await
-    .ok()
-    .flatten();
+    .await;
 
-    let Some((name, host_user_id, max_players)) = lobby else {
-        return Json(json!({
-            "success": false,
-            "error": "lobby_not_found"
-        }));
+    let Some((name, host_user_id, max_players)) = (match lobby {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("Lobby lookup failed: {error}");
+            return Json(json!({"success": false, "error": "database_error"}));
+        }
+    }) else {
+        return Json(json!({"success": false, "error": "lobby_not_found"}));
     };
 
-    let already_joined: bool = sqlx::query_scalar::<_, i64>(
-        r#"
-        SELECT COUNT(*)
-        FROM lobby_players
-        WHERE lobby_id = ? AND user_id = ?
-        "#,
+    let mut tx = match state.db.begin().await {
+        Ok(tx) => tx,
+        Err(error) => {
+            eprintln!("Failed to begin lobby join transaction: {error}");
+            return Json(json!({"success": false, "error": "database_error"}));
+        }
+    };
+
+    let already_joined: bool = match sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM lobby_players WHERE lobby_id = ? AND user_id = ?",
     )
-    .bind(&lobby_id)
-    .bind(&user_id)
-    .fetch_one(&state.db)
-    .await
-    .unwrap_or(0)
-        > 0;
+    .bind(&lobby_id).bind(&user_id)
+    .fetch_one(&mut *tx).await {
+        Ok(count) => count > 0,
+        Err(error) => {
+            eprintln!("Failed to check lobby membership: {error}");
+            let _ = tx.rollback().await;
+            return Json(json!({"success": false, "error": "database_error"}));
+        }
+    };
 
     if already_joined {
-        let players: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM lobby_players WHERE lobby_id = ?")
-                .bind(&lobby_id)
-                .fetch_one(&state.db)
-                .await
-                .unwrap_or(0);
-
+        let players: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM lobby_players WHERE lobby_id = ?",
+        )
+        .bind(&lobby_id).fetch_one(&mut *tx).await.unwrap_or(0);
+        let _ = tx.commit().await;
         return Json(json!({
-            "success": true,
-            "alreadyJoined": true,
-            "lobbyId": lobby_id,
-            "name": name,
-            "hostUserId": host_user_id,
-            "players": players,
+            "success": true, "alreadyJoined": true, "lobbyId": lobby_id,
+            "name": name, "hostUserId": host_user_id, "players": players,
             "maxPlayers": max_players,
             "status": if players >= max_players as i64 { "full" } else { "waiting" }
         }));
     }
 
-    let players: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM lobby_players WHERE lobby_id = ?")
-        .bind(&lobby_id)
-        .fetch_one(&state.db)
-        .await
-        .unwrap_or(0);
-
-    if players >= max_players as i64 {
-        return Json(json!({
-            "success": false,
-            "error": "lobby_full",
-            "players": players,
-            "maxPlayers": max_players
-        }));
-    }
-
-    let result = sqlx::query(
+    // Capacity check and insertion are one atomic SQLite statement.
+    let inserted = sqlx::query(
         r#"
         INSERT INTO lobby_players (lobby_id, user_id, ready)
-        VALUES (?, ?, 0)
+        SELECT ?, ?, 0
+        WHERE (SELECT COUNT(*) FROM lobby_players WHERE lobby_id = ?) < ?
         "#,
     )
-    .bind(&lobby_id)
-    .bind(&user_id)
-    .execute(&state.db)
-    .await;
+    .bind(&lobby_id).bind(&user_id).bind(&lobby_id).bind(max_players)
+    .execute(&mut *tx).await;
 
-    if let Err(error) = result {
-        eprintln!("Failed to join lobby: {error}");
+    let did_insert = match inserted {
+        Ok(result) => result.rows_affected() > 0,
+        Err(error) => {
+            eprintln!("Failed to join lobby: {error}");
+            let _ = tx.rollback().await;
+            return Json(json!({"success": false, "error": "join_failed"}));
+        }
+    };
+
+    if !did_insert {
+        let _ = tx.rollback().await;
+        let players: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM lobby_players WHERE lobby_id = ?",
+        )
+        .bind(&lobby_id).fetch_one(&state.db).await.unwrap_or(0);
         return Json(json!({
-            "success": false,
-            "error": "join_failed"
+            "success": false, "error": "lobby_full",
+            "players": players, "maxPlayers": max_players
         }));
     }
 
-    let new_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM lobby_players WHERE lobby_id = ?")
-            .bind(&lobby_id)
-            .fetch_one(&state.db)
-            .await
-            .unwrap_or(players + 1);
+    if let Err(error) = tx.commit().await {
+        eprintln!("Failed to commit lobby join: {error}");
+        return Json(json!({"success": false, "error": "join_failed"}));
+    }
+
+    let new_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM lobby_players WHERE lobby_id = ?",
+    )
+    .bind(&lobby_id).fetch_one(&state.db).await.unwrap_or(1);
 
     println!("Lobby join: lobby={} user={}", lobby_id, user_id);
-
     Json(json!({
         "success": true,
         "alreadyJoined": false,
@@ -1275,68 +1232,110 @@ async fn set_lobby_ready_handler(
     }
 }
 
+
 async fn leave_lobby_handler(
     State(state): State<AppState>,
     Path(lobby_id): Path<String>,
     Json(request): Json<LobbyJoinRequest>,
 ) -> Json<Value> {
-    let user_id: Option<String> =
-        sqlx::query_scalar("SELECT user_id FROM sessions WHERE token = ?")
-            .bind(&request.token)
-            .fetch_optional(&state.db)
-            .await
-            .unwrap_or(None);
-
-    let Some(user_id) = user_id else {
-        return Json(json!({
-            "success": false,
-            "error": "invalid_session"
-        }));
+    let user_id: Option<String> = match sqlx::query_scalar(
+        "SELECT user_id FROM sessions WHERE token = ?",
+    )
+    .bind(&request.token)
+    .fetch_optional(&state.db)
+    .await {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("Session lookup failed while leaving lobby: {error}");
+            return Json(json!({"success": false, "error": "database_error"}));
+        }
     };
 
-    let result = sqlx::query(
-        r#"
-        DELETE FROM lobby_players
-        WHERE lobby_id = ? AND user_id = ?
-        "#,
-    )
-    .bind(&lobby_id)
-    .bind(&user_id)
-    .execute(&state.db)
-    .await;
+    let Some(user_id) = user_id else {
+        return Json(json!({"success": false, "error": "invalid_session"}));
+    };
 
-    match result {
-        Ok(result) => {
-            let remaining: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM lobby_players WHERE lobby_id = ?")
-                    .bind(&lobby_id)
-                    .fetch_one(&state.db)
-                    .await
-                    .unwrap_or(0);
-
-            if remaining == 0 {
-                let _ = sqlx::query("DELETE FROM lobbies WHERE lobby_id = ?")
-                    .bind(&lobby_id)
-                    .execute(&state.db)
-                    .await;
-            }
-
-            Json(json!({
-                "success": true,
-                "removed": result.rows_affected() > 0,
-                "lobbyId": lobby_id,
-                "players": remaining
-            }))
+    let mut tx = match state.db.begin().await {
+        Ok(tx) => tx,
+        Err(error) => {
+            eprintln!("Failed to begin lobby leave transaction: {error}");
+            return Json(json!({"success": false, "error": "database_error"}));
         }
+    };
 
+    let removed = match sqlx::query(
+        "DELETE FROM lobby_players WHERE lobby_id = ? AND user_id = ?",
+    )
+    .bind(&lobby_id).bind(&user_id)
+    .execute(&mut *tx).await {
+        Ok(result) => result.rows_affected() > 0,
         Err(error) => {
             eprintln!("Failed to leave lobby: {error}");
-            Json(json!({
-                "success": false,
-                "error": "leave_failed"
-            }))
+            let _ = tx.rollback().await;
+            return Json(json!({"success": false, "error": "leave_failed"}));
+        }
+    };
+
+    // Promote the earliest remaining member if the departing player was host.
+    if let Err(error) = sqlx::query(
+        r#"
+        UPDATE lobbies
+        SET host_user_id = (
+            SELECT user_id FROM lobby_players
+            WHERE lobby_id = ?
+            ORDER BY joined_at ASC, user_id ASC
+            LIMIT 1
+        )
+        WHERE lobby_id = ? AND host_user_id = ?
+          AND EXISTS (SELECT 1 FROM lobby_players WHERE lobby_id = ?)
+        "#,
+    )
+    .bind(&lobby_id).bind(&lobby_id).bind(&user_id).bind(&lobby_id)
+    .execute(&mut *tx).await {
+        eprintln!("Failed to transfer lobby host: {error}");
+        let _ = tx.rollback().await;
+        return Json(json!({"success": false, "error": "host_transfer_failed"}));
+    }
+
+    let remaining: i64 = match sqlx::query_scalar(
+        "SELECT COUNT(*) FROM lobby_players WHERE lobby_id = ?",
+    )
+    .bind(&lobby_id).fetch_one(&mut *tx).await {
+        Ok(count) => count,
+        Err(error) => {
+            eprintln!("Failed to count remaining lobby players: {error}");
+            let _ = tx.rollback().await;
+            return Json(json!({"success": false, "error": "database_error"}));
+        }
+    };
+
+    if remaining == 0 {
+        if let Err(error) = sqlx::query("DELETE FROM lobbies WHERE lobby_id = ?")
+            .bind(&lobby_id).execute(&mut *tx).await {
+            eprintln!("Failed to clean up empty lobby: {error}");
+            let _ = tx.rollback().await;
+            return Json(json!({"success": false, "error": "lobby_cleanup_failed"}));
         }
     }
+
+    if let Err(error) = tx.commit().await {
+        eprintln!("Failed to commit lobby leave: {error}");
+        return Json(json!({"success": false, "error": "leave_failed"}));
+    }
+
+    let new_host: Option<String> = sqlx::query_scalar(
+        "SELECT host_user_id FROM lobbies WHERE lobby_id = ?",
+    )
+    .bind(&lobby_id).fetch_optional(&state.db).await.unwrap_or(None);
+
+    Json(json!({
+        "success": true,
+        "removed": removed,
+        "lobbyId": lobby_id,
+        "players": remaining,
+        "hostUserId": new_host,
+        "lobbyClosed": remaining == 0
+    }))
 }
 
 async fn db_check_handler(State(state): State<AppState>) -> Json<Value> {
