@@ -26,7 +26,7 @@ The `/api/v1/auth/psn` and `/api/v1/protocol` routes return HTTP 501 instead of 
 - Transactional HTTP lobby creation and leave operations, including automatic host promotion and empty-lobby cleanup.
 - Atomic lobby-capacity enforcement for HTTP joins (maximum 8 players), plus validation of requested capacity and lobby names.
 - Authenticated HTTP lobby ready/unready endpoint with per-lobby ready-player counts.
-- Custom offline-match records and KLAY-local achievement records. Match-start events do not unlock achievements; completion records grant only the corresponding custom achievement. These are not official platform trophies.
+- Custom offline-match records and KLAY-local achievement records. Match-start events do not unlock achievements; client-reported completion records grant only the corresponding custom achievement. These records are not independently verified by the game server and are not official platform trophies.
 - TCP frame codec regression tests.
 
 These features operate within this custom protocol; they do not establish compatibility with the original game.
