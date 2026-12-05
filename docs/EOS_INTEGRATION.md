@@ -53,5 +53,5 @@ Console SDK access is subject to Epic Developer Portal access and platform-holde
 
 - SQLite KLAY lobby backend: implemented in this repository.
 - EOS runtime integration: not implemented yet.
-- EOS credentials: not configured.
+- EOS product identifiers are managed in the Developer Portal and supplied through the deployment environment; no credential values are stored in this repository.
 - PS4/PS5 game-client compatibility: not verified.
