@@ -603,9 +603,9 @@ async fn record_offline_start_handler(
     };
 
     // Starting a match must not unlock achievements. Achievement records
-    // are granted only by verified completion events in record_offline_match.
+    // are recorded only when the client reports a completed match in record_offline_match.
     let unlocked: i64 = match sqlx::query_scalar(
-        "SELECT COUNT(*) FROM klay_achievements WHERE user_id = ?",
+        "SELECT COUNT(*) FROM klay_achievements WHERE user_id = ? AND achievement_id IN ('offline_counselor_first_match', 'offline_jason_first_match')",
     )
     .bind(&user_id)
     .fetch_one(&state.db)
@@ -629,8 +629,8 @@ async fn record_offline_start_handler(
         "match_id": match_id,
         "mode": request.mode,
         "custom_achievements_unlocked": unlocked,
-        "custom_achievements_total": 999,
-        "note": "Custom KLAY backend records only, not official PSN trophies"
+        "custom_achievements_total": 2,
+        "note": "Client-reported KLAY progress; not independently verified by the game server and not official PSN trophies"
     }))
 }
 
