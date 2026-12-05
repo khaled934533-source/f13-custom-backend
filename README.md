@@ -31,6 +31,19 @@ The `/api/v1/auth/psn` and `/api/v1/protocol` routes return HTTP 501 instead of 
 
 These features operate within this custom protocol; they do not establish compatibility with the original game.
 
+## Epic Online Services (EOS)
+
+The planned online multiplayer layer is EOS Lobbies + EOS Sessions, with SQLite retained for KLAY-local records and the development fallback. See [docs/EOS_INTEGRATION.md](docs/EOS_INTEGRATION.md) for the architecture and delivery phases.
+
+**EOS runtime integration is not implemented yet.** The EOS SDK must also be integrated into a compatible game client. Backend configuration alone cannot make an unmodified game client use EOS.
+
+- Lobbies are intended for party formation, discovery, readiness, and owner migration.
+- Sessions are intended to represent the actual playable match instance; dedicated servers must use Sessions.
+- EOS Connect is the planned authentication path for EOS Game Services.
+- EOS does not replace PSN authentication or establish compatibility with the original Friday the 13th client.
+
+Copy `.env.example` as a local configuration reference and fill the public Product/Sandbox/Deployment identifiers from the EOS Developer Portal. Do not commit secrets or access tokens. EOS services have no royalty or hosting fees, but this does not mean the separate game server hosting is free.
+
 ## Environment
 
 - `HOST` (default `0.0.0.0`)
@@ -39,6 +52,7 @@ These features operate within this custom protocol; they do not establish compat
 - `TCP_HOST` (default `0.0.0.0`)
 - `TCP_PORT` (default `9000`)
 - `PUBLIC_URL` (public HTTPS URL)
+- `EOS_PRODUCT_ID`, `EOS_SANDBOX_ID`, `EOS_DEPLOYMENT_ID` (planned EOS client configuration; not consumed by the backend yet)
 
 Do not use an ephemeral filesystem path for the production SQLite database. Configure a persistent volume and point `DATABASE_URL` at its mounted path. Back up the database before deployments or migrations.
 
