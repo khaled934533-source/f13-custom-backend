@@ -1127,9 +1127,10 @@ async fn join_lobby_handler(
         INSERT INTO lobby_players (lobby_id, user_id, ready)
         SELECT ?, ?, 0
         WHERE (SELECT COUNT(*) FROM lobby_players WHERE lobby_id = ?) < ?
+          AND EXISTS (SELECT 1 FROM lobbies WHERE lobby_id = ? AND started = 0)
         "#,
     )
-    .bind(&lobby_id).bind(&user_id).bind(&lobby_id).bind(max_players)
+    .bind(&lobby_id).bind(&user_id).bind(&lobby_id).bind(max_players).bind(&lobby_id)
     .execute(&mut *tx).await;
 
     let did_insert = match inserted {
@@ -1213,11 +1214,17 @@ async fn set_lobby_ready_handler(
     };
 
     let result = sqlx::query(
-        "UPDATE lobby_players SET ready = ? WHERE lobby_id = ? AND user_id = ?"
+        r#"
+        UPDATE lobby_players
+        SET ready = ?
+        WHERE lobby_id = ? AND user_id = ?
+          AND EXISTS (SELECT 1 FROM lobbies WHERE lobby_id = ? AND started = 0)
+        "#
     )
     .bind(request.ready)
     .bind(&lobby_id)
     .bind(&user_id)
+    .bind(&lobby_id)
     .execute(&state.db)
     .await;
 
