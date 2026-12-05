@@ -25,7 +25,7 @@ The `/api/v1/auth/psn` and `/api/v1/protocol` routes return HTTP 501 instead of 
 - TCP session creation and leave operations use database transactions; TCP joins enforce the 8-player capacity atomically and promote a new host when the current host leaves.
 - Transactional HTTP lobby creation and leave operations, including automatic host promotion and empty-lobby cleanup.
 - Atomic lobby-capacity enforcement for HTTP joins (maximum 8 players), plus validation of requested capacity and lobby names.
-- Authenticated HTTP lobby ready/unready endpoint with per-lobby ready-player counts.
+- Authenticated HTTP lobby ready/unready endpoint with per-lobby ready-player counts, plus a host-only start endpoint that requires every member to be ready. Lobby joins and readiness changes are blocked after the lobby starts.
 - Custom offline-match records and KLAY-local achievement records. Match-start events do not unlock achievements; client-reported completion records grant only the corresponding custom achievement. These records are not independently verified by the game server and are not official platform trophies.
 - TCP frame codec regression tests.
 
@@ -81,6 +81,7 @@ The HTTP service and custom TCP listener run as separate listeners in the same p
 - `GET /api/v1/lobbies/:lobby_id`
 - `POST /api/v1/lobbies/:lobby_id/join`
 - `POST /api/v1/lobbies/:lobby_id/ready` — authenticated ready/unready state
+- `POST /api/v1/lobbies/:lobby_id/start` — host-only start; all members must be ready
 - `POST /api/v1/lobbies/:lobby_id/leave`
 
 A successful build, health check, or TCP socket connection proves only that the service is running. It does not prove that a PS4/PS5 game client can authenticate or join a match. Do not advertise console compatibility until protocol behavior is established from legitimate client/server traces and tested on target game versions.
