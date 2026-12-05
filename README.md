@@ -22,6 +22,7 @@ The `/api/v1/auth/psn` and `/api/v1/protocol` routes return HTTP 501 instead of 
 - HTTP health and database checks.
 - KLAY-local account creation, session validation, heartbeat, and profile lookup.
 - SQLite-backed lobby membership and ready-state operations in the custom TCP service.
+- TCP session creation and leave operations use database transactions; TCP joins enforce the 8-player capacity atomically and promote a new host when the current host leaves.
 - Transactional HTTP lobby creation and leave operations, including automatic host promotion and empty-lobby cleanup.
 - Atomic lobby-capacity enforcement for HTTP joins (maximum 8 players), plus validation of requested capacity and lobby names.
 - Authenticated HTTP lobby ready/unready endpoint with per-lobby ready-player counts.
