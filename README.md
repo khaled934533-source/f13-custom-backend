@@ -22,6 +22,8 @@ The `/api/v1/auth/psn` and `/api/v1/protocol` routes return HTTP 501 instead of 
 - HTTP health and database checks.
 - KLAY-local account creation, session validation, heartbeat, and profile lookup.
 - SQLite-backed lobby membership and ready-state operations in the custom TCP service.
+- Transactional HTTP lobby creation and leave operations, including automatic host promotion and empty-lobby cleanup.
+- Atomic lobby-capacity enforcement for HTTP joins (maximum 8 players), plus validation of requested capacity and lobby names.
 - Authenticated HTTP lobby ready/unready endpoint with per-lobby ready-player counts.
 - Custom offline-match records and KLAY-local achievement records. These are not official platform trophies.
 - TCP frame codec regression tests.
